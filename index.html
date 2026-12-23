@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Particle Hand</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#9b9a9e;font:14px system-ui,sans-serif}
+  #gl{display:block;width:100vw;height:100vh;touch-action:none}
+  #ui{position:fixed;left:16px;top:16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;right:16px}
+  button{border:0;border-radius:20px;padding:9px 18px;background:#1d1c20;color:#fff;font:inherit;cursor:pointer}
+  button:focus-visible{outline:3px solid #ff7a45}
+  #msg{color:#111;background:#ffffffb0;padding:7px 12px;border-radius:14px}
+  #pip{position:fixed;right:14px;bottom:14px;width:200px;height:150px;background:#111;border-radius:6px}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="ui"><button id="start">Start camera</button><span id="msg">Demo playing. Move or press the mouse to try it.</span></div>
+<canvas id="pip" width="200" height="150" hidden></canvas>
+<video id="video" playsinline muted hidden></video>
+<script>
+'use strict';
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', {antialias: true, preserveDrawingBuffer: false});
+const msg = document.getElementById('msg');
+if (!gl) msg.textContent = 'This browser has WebGL turned off, so the particles cannot be drawn.';
+
+/* ---------- shaders ---------- */
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  return p;
+}
+const bgP = program(
+  'attribute vec2 p; varying vec2 v; void main(){v=p; gl_Position=vec4(p,0.,1.);}',
+  `precision mediump float; varying vec2 v; uniform float heat, asp, flash; uniform vec2 c;
+   void main(){
+     vec2 d=(v-c)*vec2(asp,1.); float r=length(d);
+     vec3 cool=mix(vec3(.95,.94,.96), vec3(.23,.22,.25), smoothstep(0.,1.9,r));
+     vec3 warm=mix(vec3(1.,.74,.55), vec3(.34,.12,.11), smoothstep(0.,1.8,r));
+     vec3 col=mix(cool,warm,heat)+flash*.35*(1.-smoothstep(0.,1.4,r));
+     col+=(fract(sin(dot(v,vec2(12.9898,78.233)))*43758.5453)-.5)*.025;
+     gl_FragColor=vec4(col,1.);
+   }`);
+const ptP = program(
+  `attribute vec3 p; attribute vec4 col; attribute float size; uniform float asp, scale; varying vec4 c;
+   void main(){ float k=2.6/(2.6-p.z); gl_Position=vec4(p.x*k/asp, p.y*k, 0., 1.);
+     gl_PointSize=max(1., size*k*scale); c=col; }`,
+  `precision mediump float; varying vec4 c;
+   void main(){ vec2 q=gl_PointCoord*2.-1.; float r=dot(q,q); if(r>1.) discard;
+     float light=max(0., 1.-length(q-vec2(-.35,-.4))*1.6);
+     gl_FragColor=vec4(c.rgb+light*.55, c.a*(1.-r*r*.5)); }`);
+const lnP = program(
+  `attribute vec3 p; attribute vec4 col; uniform float asp; varying vec4 c;
+   void main(){ float k=2.6/(2.6-p.z); gl_Position=vec4(p.x*k/asp, p.y*k, 0., 1.); c=col; }`,
+  'precision mediump float; varying vec4 c; void main(){ gl_FragColor=c; }');
+
+const quad = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+
+/* ---------- particles ---------- */
+const HAND = 11000, DEBRIS = 1800, N = HAND + DEBRIS;
+const RINGS = 16, SEG = 140;
+const pos = new Float32Array(N*3), vel = new Float32Array(N*3);
+const col = new Float32Array(N*4), size = new Float32Array(N), seed = new Float32Array(N*4);
+const rand = (a=0, b=1) => a + Math.random()*(b-a);
+for (let i = 0; i < N; i++) {
+  seed.set([Math.random(), Math.random(), Math.random(), Math.random()], i*4);
+  pos.set([rand(-2,2), rand(-1.4,1.4), rand(-1,1)], i*3);
+}
+const ringData = Array.from({length: RINGS}, () => ({
+  r: rand(.24,.62), tilt: rand(-.9,.9), yaw: rand(-.8,.8), spin: rand(.25,1.1)*(Math.random()<.5?-1:1),
+  dx: rand(-.08,.08), dy: rand(-.08,.08)
+}));
+const lines = new Float32Array((RINGS*SEG + N) * 2 * 7);
+const buf = {p: gl.createBuffer(), c: gl.createBuffer(), s: gl.createBuffer(), l: gl.createBuffer()};
+
+/* ---------- hand skeleton ---------- */
+const BONES = [ // landmark a, b, radius a, radius b (in palm units)
+  [0,1,.26,.2],[1,2,.2,.15],[2,3,.15,.12],[3,4,.12,.09],
+  [0,5,.27,.17],[5,6,.15,.12],[6,7,.12,.11],[7,8,.11,.08],
+  [0,9,.28,.18],[9,10,.16,.125],[10,11,.125,.11],[11,12,.11,.085],
+  [0,13,.27,.17],[13,14,.15,.12],[14,15,.12,.105],[15,16,.105,.08],
+  [0,17,.25,.14],[17,18,.13,.105],[18,19,.105,.095],[19,20,.095,.07],
+  [5,9,.17,.18],[9,13,.18,.17],[13,17,.17,.14],[1,5,.17,.15],
+  [21,0,.5,.3]  // forearm
+];
+const boneCdf = [];
+{
+  const w = BONES.map((b,i) => (i === 24 ? 4.5 : i < 20 && i % 4 === 0 ? 1.7 : 1) * (b[2]+b[3]));
+  const total = w.reduce((a,b) => a+b, 0);
+  let acc = 0; for (const x of w) boneCdf.push(acc += x/total);
+}
+const boneOf = new Uint8Array(HAND);
+for (let i = 0; i < HAND; i++) boneOf[i] = Math.max(0, boneCdf.findIndex(c => seed[i*4] <= c));
+
+/* A synthetic hand for the demo and mouse control. curl: 0 open, 1 folded, per finger. */
+function makeHand(cx, cy, curl, tilt, s = .33) {
+  const pts = [[0,0,0]];
+  const add = (bx, by, ang, lens, c, bend) => {
+    let x = bx, y = by, z = 0, a = 0;
+    pts.push([x,y,z]);
+    lens.forEach((L, j) => {
+      a += c * bend[j];
+      x += Math.sin(ang)*Math.cos(a)*L; y += Math.cos(ang)*Math.cos(a)*L; z += Math.sin(a)*L;
+      pts.push([x,y,z]);
+    });
+  };
+  add(-.34, .32, -.95 + curl[0]*1.3, [.38,.34,.3], curl[0], [.4,.7,.9]);
+  const base = [[-.3,.95,-.24],[0,1,-.02],[.27,.94,.18],[.5,.82,.4]];
+  const len = [[.46,.3,.26],[.5,.34,.28],[.46,.32,.27],[.36,.25,.24]];
+  base.forEach((b, i) => add(b[0], b[1], b[2], len[i], curl[i+1], [1.35,1.65,1.1]));
+  const co = Math.cos(tilt), si = Math.sin(tilt);
+  return pts.map(([x,y,z]) => [cx + (x*co + y*si)*s, cy + (-x*si + y*co)*s, z*s]);
+}
+
+/* ---------- input ---------- */
+let tracked = null, trackedAt = -1e9, mouse = null, cameraOn = false;
+cv.addEventListener('pointermove', e => { if (!cameraOn) mouse = {...mouse, x: e.clientX, y: e.clientY, at: performance.now()}; });
+cv.addEventListener('pointerdown', e => { if (!cameraOn) mouse = {x: e.clientX, y: e.clientY, down: true, at: performance.now()}; });
+addEventListener('pointerup', () => { if (mouse) { mouse.down = false; mouse.at = performance.now(); } });
+
+const curlNow = [0,0,0,0,0];
+function demoHand(t) {
+  const c = t % 16;
+  if (c < 1.8 || c > 14.5) return null;                 // vortex with no hand
+  const poses = [[2,[0,0,0,0,0]],[4.2,[.35,.35,.35,.35,.35]],[5.8,[.8,0,1,1,1]],[7.2,[.8,0,0,1,1]],
+                 [9.6,[1,1,1,1,1]],[11,[0,0,0,0,0]],[13,[1,1,1,1,1]],[14.5,[0,0,0,0,0]]];
+  return {curl: poses.find(p => c < p[0])?.[1] || poses[0][1],
+          x: Math.sin(t*.9)*.16, y: -.3 + Math.sin(t*1.4)*.05, tilt: Math.sin(t*.7)*.3};
+}
+function currentHand(now, dt) {
+  if (cameraOn) return now - trackedAt < 350 ? tracked : null;
+  let target;
+  if (mouse && (mouse.down || now - mouse.at < 4000)) {
+    const h = innerHeight/2;
+    target = {curl: Array(5).fill(mouse.down ? 1 : 0), x: (mouse.x - innerWidth/2)/h, y: (h - mouse.y)/h - .33,
+              tilt: (mouse.x/innerWidth - .5)*.6};
+  } else target = demoHand(now/1000);
+  if (!target) return null;
+  for (let i = 0; i < 5; i++) curlNow[i] += (target.curl[i] - curlNow[i]) * Math.min(1, dt*12);
+  return makeHand(target.x, target.y, curlNow, target.tilt);
+}
+
+/* ---------- simulation ---------- */
+let heat = 0, flash = 0, fistAt = -1e9, present = 0, center = [0,0,0], palm = .25, scale = 1, asp = 1;
+const dist = (a, b) => Math.hypot(a[0]-b[0], a[1]-b[1], a[2]-b[2]);
+
+function burst() {
+  flash = 1;
+  for (let i = 0; i < N; i++) {
+    const k = i*3, dx = pos[k]-center[0], dy = pos[k+1]-center[1], d = Math.hypot(dx,dy) + .08;
+    const f = rand(1.5, 5.5);
+    vel[k] += dx/d*f + rand(-.6,.6); vel[k+1] += dy/d*f + rand(-.6,.6); vel[k+2] += rand(-1.5,2.5);
+  }
+}
+
+function step(t, dt, hand, now) {
+  let fist = false;
+  if (hand) {
+    palm = dist(hand[0], hand[9]) || .25;
+    for (let j = 0; j < 3; j++) center[j] += ((hand[0][j]+hand[9][j])/2 - center[j]) * Math.min(1, dt*14);
+    const open = [8,12,16,20].reduce((s,i) => s + dist(hand[i], hand[0]), 0) / 4 / palm;
+    fist = open < 1.15;
+    if (fist) fistAt = now;
+    if (open > 1.6 && heat > .45 && now - fistAt < 600) { burst(); fistAt = -1e9; }
+    const dx = hand[0][0]-hand[9][0], dy = hand[0][1]-hand[9][1], m = Math.hypot(dx,dy) || 1;
+    hand = hand.concat([[hand[0][0] + dx/m*1.0 + .75, hand[0][1] + dy/m*1.0 - .35, hand[0][2]]]);
+  }
+  present += ((hand ? 1 : 0) - present) * Math.min(1, dt*3);
+  heat += ((fist ? 1 : 0) - heat) * Math.min(1, dt*(fist ? 1.8 : 2.5));
+  flash *= Math.exp(-dt*4);
+
+  const damp = Math.exp(-dt*7);
+  for (let i = 0; i < HAND; i++) {
+    const k = i*3, s1 = seed[i*4+1], s2 = seed[i*4+2], s3 = seed[i*4+3];
+    let tx, ty, tz, stiff, spark = s3 > .93, shade = 0;
+    if (hand) {
+      const [a, b, ra, rb] = BONES[boneOf[i]], A = hand[a], B = hand[b];
+      const u = s1, r = (ra + (rb-ra)*u) * palm * (spark ? 1.25 : Math.sqrt((s3*7.31)%1)*.35 + .68);
+      let ax = B[0]-A[0], ay = B[1]-A[1], az = B[2]-A[2];
+      const L = Math.hypot(ax,ay,az) || 1e-4; ax/=L; ay/=L; az/=L;
+      let ex = -ay, ey = ax; const em = Math.hypot(ex,ey) || 1; ex/=em; ey/=em;
+      const fx = -az*ey, fy = az*ex, fz = ax*ey - ay*ex;
+      const th = s2*6.2832, ct = Math.cos(th)*r, st = Math.sin(th)*r;
+      tx = A[0] + (B[0]-A[0])*u + ex*ct + fx*st;
+      ty = A[1] + (B[1]-A[1])*u + ey*ct + fy*st;
+      tz = A[2] + (B[2]-A[2])*u + fz*st;
+      shade = (-(ex*ct) + ey*ct + fz*st*1.4) / (r || 1);
+      stiff = 190 + s3*200;
+    } else {                                              // vortex ring
+      const th = s1*6.2832 + t*(.6 + s3*.4), ph = s2*6.2832 + th*3 + t*2;
+      const R = .55, r = .08 + .17*s3;
+      const x = (R + r*Math.cos(ph))*Math.cos(th), y = (R + r*Math.cos(ph))*Math.sin(th), z = r*Math.sin(ph);
+      const tip = .75 + Math.sin(t*.4)*.3;
+      tx = x + Math.sin(t*.5)*.1; ty = y*Math.cos(tip) - z*Math.sin(tip) - .1; tz = y*Math.sin(tip) + z*Math.cos(tip);
+      stiff = 22;
+    }
+    if (hand) stiff *= 1 - flash*.97;
+    vel[k]   = (vel[k]   + (tx-pos[k]  )*stiff*dt) * (hand ? Math.exp(-dt*17*(1-flash*.85)) : damp);
+    vel[k+1] = (vel[k+1] + (ty-pos[k+1])*stiff*dt) * (hand ? Math.exp(-dt*17*(1-flash*.85)) : damp);
+    vel[k+2] = (vel[k+2] + (tz-pos[k+2])*stiff*dt) * (hand ? Math.exp(-dt*17*(1-flash*.85)) : damp);
+
+    let v = hand ? .29 + shade*.13 + ((s2*13.7)%1 - .5)*.2 : .42 + s2*.45, rr = v, gg = v, bb = v*1.05;
+    if (spark) { rr = gg = bb = .92; }
+    if (heat > .02) {
+      const glow = Math.max(0, (Math.sin(pos[k]*23 + pos[k+1]*11 + t*3) + Math.sin(pos[k+1]*29 - pos[k]*7 - t*2) + Math.sin((pos[k]-pos[k+1])*17 + t)) / 3 + .12);
+      const hr = .5 + glow*1.6, hg = .09 + glow*.75 + (spark ? .5 : 0), hb = .05 + glow*.15 + (spark ? .35 : 0);
+      rr += (hr-rr)*heat; gg += (hg-gg)*heat; bb += (hb-bb)*heat;
+    }
+    col[i*4] = rr; col[i*4+1] = gg; col[i*4+2] = bb; col[i*4+3] = .95;
+    size[i] = spark ? 2.2 + s2*3.5 : hand ? 3.6 + s2*2.4 : 2 + s2*3;
+  }
+
+  for (let i = HAND; i < N; i++) {                        // floating drops and floor rubble
+    const k = i*3, s0 = seed[i*4], s1 = seed[i*4+1], s2 = seed[i*4+2], s3 = seed[i*4+3];
+    let tx, ty, tz = s2*1.6 - .8;
+    if (s3 < .72) {
+      tx = ((s0 + t*.012*(s1-.2) + 10) % 1 - .5) * 2.3*asp;
+      ty = -.86 - s1*s1*.2 + Math.sin(tx*5 + t*1.3 + tz*4)*.045 + Math.max(0, .5 - Math.abs(tx - center[0]))*.14*present;
+    } else {
+      const a = s0*6.2832 + t*(.08 + s1*.22), r = .45 + s1*1.2;
+      tx = center[0] + Math.cos(a)*r*1.35; ty = center[1] + Math.sin(a)*r*.62 + (s2-.5)*.5;
+    }
+    for (let j = 0; j < 3; j++) vel[k+j] = (vel[k+j] + ((j===0?tx:j===1?ty:tz) - pos[k+j])*14*dt) * Math.exp(-dt*3.5);
+    const red = i % 61 === 0, v = .45 + s2*.55;
+    col[i*4] = red ? .75 : v + heat*.2; col[i*4+1] = red ? .12 : v - heat*.08; col[i*4+2] = red ? .2 : v - heat*.1;
+    col[i*4+3] = .85;
+    size[i] = 2 + Math.pow(s1, 6)*13 + s2*3;
+  }
+  for (let k = 0; k < N*3; k++) pos[k] += vel[k]*dt;
+}
+
+/* ---------- drawing ---------- */
+let nLine = 0;
+function vert(x,y,z,r,g,b,a) { const o = nLine*7; lines[o]=x; lines[o+1]=y; lines[o+2]=z; lines[o+3]=r; lines[o+4]=g; lines[o+5]=b; lines[o+6]=a; nLine++; }
+function buildLines(t) {
+  nLine = 0;
+  for (const g of ringData) {
+    if (present < .03) break;
+    let px, py, pz;
+    const c = Math.cos(g.tilt + Math.sin(t*g.spin*.5)*.4), s = Math.sin(g.tilt + Math.sin(t*g.spin*.5)*.4);
+    const cy = Math.cos(g.yaw + t*g.spin*.3), sy = Math.sin(g.yaw + t*g.spin*.3);
+    const R = g.r * (palm/.33) * (1 + flash*1.4);
+    for (let i = 0; i <= SEG; i++) {
+      const a = i/SEG*6.2832 + t*g.spin, x = Math.cos(a)*R, y = Math.sin(a)*R*c, z = Math.sin(a)*R*s;
+      const X = center[0] + g.dx + x*cy + z*sy*.5, Y = center[1] + g.dy + y + x*sy*.25, Z = z*cy - x*sy*.5;
+      if (i) {
+        const hi = (i + (g.r*997|0)) % 9 < 3, v = hi ? .96 : .34, al = present*(hi ? .8 : .5);
+        vert(px,py,pz, v+heat*.3, v, v-heat*.05, al); vert(X,Y,Z, v+heat*.3, v, v-heat*.05, al);
+      }
+      px = X; py = Y; pz = Z;
+    }
+  }
+  for (let i = 0; i < N; i++) {                           // streaks on fast particles
+    const k = i*3, sp = Math.hypot(vel[k], vel[k+1], vel[k+2]);
+    if (sp < 1.3) continue;
+    const a = Math.min(.8, (sp-1.3)*.4), r = col[i*4], g = col[i*4+1], b = col[i*4+2];
+    vert(pos[k], pos[k+1], pos[k+2], r+.2, g+.2, b+.2, a);
+    vert(pos[k]-vel[k]*.055, pos[k+1]-vel[k+1]*.055, pos[k+2]-vel[k+2]*.055, r, g, b, 0);
+  }
+}
+function attrib(prog, name, buffer, data, n, stride = 0, offset = 0) {
+  const loc = gl.getAttribLocation(prog, name);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  if (data) gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, n, gl.FLOAT, false, stride, offset);
+}
+function off() { for (let i = 0; i < 4; i++) gl.disableVertexAttribArray(i); }
+function draw() {
+  gl.viewport(0, 0, cv.width, cv.height);
+  off(); gl.disable(gl.BLEND); gl.useProgram(bgP);
+  gl.uniform1f(gl.getUniformLocation(bgP,'heat'), heat);
+  gl.uniform1f(gl.getUniformLocation(bgP,'asp'), asp);
+  gl.uniform1f(gl.getUniformLocation(bgP,'flash'), flash);
+  gl.uniform2f(gl.getUniformLocation(bgP,'c'), center[0]/asp*.6, center[1]*.6 + .18);
+  attrib(bgP, 'p', quad, null, 2);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  off(); gl.useProgram(ptP);
+  gl.uniform1f(gl.getUniformLocation(ptP,'asp'), asp);
+  gl.uniform1f(gl.getUniformLocation(ptP,'scale'), scale);
+  attrib(ptP, 'p', buf.p, pos, 3); attrib(ptP, 'col', buf.c, col, 4); attrib(ptP, 'size', buf.s, size, 1);
+  gl.drawArrays(gl.POINTS, 0, N);
+
+  off(); gl.useProgram(lnP);
+  gl.uniform1f(gl.getUniformLocation(lnP,'asp'), asp);
+  attrib(lnP, 'p', buf.l, lines.subarray(0, nLine*7), 3, 28, 0); attrib(lnP, 'col', buf.l, null, 4, 28, 12);
+  gl.drawArrays(gl.LINES, 0, nLine);
+}
+function resize() {
+  const d = Math.min(devicePixelRatio || 1, 2);
+  cv.width = innerWidth*d; cv.height = innerHeight*d;
+  asp = innerWidth/innerHeight; scale = cv.height/800;
+}
+addEventListener('resize', resize); resize();
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(.033, (now - last)/1000 || .016); last = now;
+  if (cameraOn) detect(now);
+  step(now/1000, dt, currentHand(now, dt), now);
+  buildLines(now/1000); draw();
+  requestAnimationFrame(frame);
+}
+
+/* ---------- camera and hand tracking (MediaPipe) ---------- */
+const video = document.getElementById('video'), pip = document.getElementById('pip'), px = pip.getContext('2d');
+const startBtn = document.getElementById('start');
+let landmarker = null, lastVideo = -1;
+
+startBtn.onclick = async () => {
+  startBtn.disabled = true;
+  let stream;
+  try {
+    msg.textContent = 'Asking for the camera…';
+    stream = await navigator.mediaDevices.getUserMedia({video: {width: 640, height: 480, facingMode: 'user'}});
+    video.srcObject = stream; await video.play();
+    msg.textContent = 'Loading the hand-tracking model…';
+    const V = '0.10.14', base = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${V}`;
+    const {FilesetResolver, HandLandmarker} = await import(base + '/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(base + '/wasm');
+    const make = delegate => HandLandmarker.createFromOptions(files, {
+      baseOptions: {delegate, modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},
+      runningMode: 'VIDEO', numHands: 1
+    });
+    landmarker = await make('GPU').catch(() => make('CPU'));
+    cameraOn = true; pip.hidden = false; startBtn.hidden = true;
+    msg.textContent = 'Show one hand. Hold a fist to heat it, then open quickly to burst.';
+  } catch (e) {
+    stream?.getTracks().forEach(tr => tr.stop());
+    startBtn.disabled = false;
+    msg.textContent = e.name === 'NotAllowedError' ? 'Camera was blocked. Allow it in the address bar, then try again.'
+      : e.name === 'NotFoundError' ? 'No camera found. The demo and mouse still work.'
+      : 'Hand tracking could not load. Check your internet connection and try again.';
+  }
+};
+
+function detect(now) {
+  if (video.currentTime === lastVideo) return;
+  lastVideo = video.currentTime;
+  const found = landmarker.detectForVideo(video, now).landmarks[0];
+  px.save(); px.translate(pip.width, 0); px.scale(-1, 1);
+  px.drawImage(video, 0, 0, pip.width, pip.height);
+  if (found) {
+    px.strokeStyle = '#fff'; px.fillStyle = '#ff6a3d'; px.lineWidth = 1.5;
+    for (const [a,b] of BONES.slice(0,23)) {
+      px.beginPath(); px.moveTo(found[a].x*pip.width, found[a].y*pip.height);
+      px.lineTo(found[b].x*pip.width, found[b].y*pip.height); px.stroke();
+    }
+    for (const p of found) { px.beginPath(); px.arc(p.x*pip.width, p.y*pip.height, 2.2, 0, 6.3); px.fill(); }
+    const va = video.videoWidth / video.videoHeight, gain = 1.25;
+    const next = found.map(p => [(.5 - p.x)*2*va*gain*Math.min(1, asp), (.5 - p.y)*2*gain, -p.z*2*va*gain]);
+    tracked = tracked && now - trackedAt < 350
+      ? next.map((p,i) => p.map((v,j) => tracked[i][j] + (v - tracked[i][j])*.65)) : next;
+    trackedAt = now;
+  }
+  px.restore();
+}
+if (gl) requestAnimationFrame(frame);
+</script>
+</body>
+</html>
